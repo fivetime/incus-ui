@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run the image as it is deployed, next to a stand-in for the socket of Incus.
 
-    deploy/image/test.py <image> [docker|podman]
+    sudo deploy/image/test.py <image> [docker|podman]
 """
 import base64
 import hashlib
@@ -88,6 +88,8 @@ def request(path, method="GET", body=None, **headers):
 
 
 failed = 0
+if os.geteuid():
+    sys.exit("Run it as root: the socket of Incus belongs to root.")
 
 
 def check(what, good):

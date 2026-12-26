@@ -34,7 +34,8 @@ jobs:
             -t "${IMAGE}:${GITHUB_SHA::7}" .
 
       - name: Test
-        run: python3 deploy/image/test.py "${IMAGE}:${GITHUB_SHA::7}" docker
+        # As root, to whom the socket of Incus belongs.
+        run: sudo python3 deploy/image/test.py "${IMAGE}:${GITHUB_SHA::7}" docker
 
       - name: Publish
         if: github.ref == 'refs/heads/main'
