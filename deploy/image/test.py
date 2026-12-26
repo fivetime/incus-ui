@@ -12,16 +12,19 @@ import re
 import shutil
 import socket
 import socketserver
+import ssl
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 
 IMAGE = sys.argv[1]
 ENGINE = sys.argv[2] if len(sys.argv) > 2 else "docker"
 NAME = "incus-ui-test"
 PORT = 8444
+COCKPIT = 19090
 HERE = "127.0.0.1:%d" % PORT
 SIZE = 64 << 20
 
@@ -66,6 +69,27 @@ class FakeIncus(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
+PASSWORD = "p\u00e4ss w+rd&=%"
+
+
+class FakeCockpit(http.server.BaseHTTPRequestHandler):
+    tries = 0
+    down = False
+
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        FakeCockpit.tries += 1
+        good = "Basic " + base64.b64encode(("root:" + PASSWORD).encode()).decode()
+        ok = self.path == "/cockpit/login" and self.headers["Authorization"] == good
+        body = b'{"csrf-token": "x"}' if ok else b"{}"
+        self.send_response(500 if self.down else 200 if ok or self.down is None else 401)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
 class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
 
@@ -79,8 +103,16 @@ def serve(path):
     return server
 
 
-def request(path, method="GET", body=None, **headers):
-    conn = http.client.HTTPConnection("127.0.0.1", PORT, timeout=20)
+TLS = ssl._create_unverified_context()
+
+
+def https(path, method="GET", body=None, **headers):
+    return request(path, method, body, http.client.HTTPSConnection(
+        "127.0.0.2", PORT, timeout=20, context=TLS), **headers)
+
+
+def request(path, method="GET", body=None, conn=None, **headers):
+    conn = conn or http.client.HTTPConnection("127.0.0.1", PORT, timeout=20)
     headers = {k.replace("_", "-"): v for k, v in headers.items()}
     conn.request(method, path, body, headers)
     resp = conn.getresponse()
@@ -106,12 +138,31 @@ tmp = tempfile.mkdtemp()
 os.chmod(tmp, 0o711)
 sock = os.path.join(tmp, "unix.socket")
 server = serve(sock)
+conf = tempfile.mkdtemp()
+os.chmod(conf, 0o755)
+subprocess.run([
+    "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=test",
+    "-keyout", conf + "/key", "-out", conf + "/cert"], check=True, capture_output=True)
+with open(conf + "/https.conf", "w") as f:
+    f.write("""server {
+    listen 127.0.0.2:%d ssl;
+    ssl_certificate /etc/incus-ui/cert;
+    ssl_certificate_key /etc/incus-ui/key;
+    set $cockpit https://127.0.0.1:%d;
+    include /etc/nginx/https.inc;
+}
+""" % (PORT, COCKPIT))
+cockpit = http.server.ThreadingHTTPServer(("127.0.0.1", COCKPIT), FakeCockpit)
+context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+context.load_cert_chain(conf + "/cert", conf + "/key")
+cockpit.socket = context.wrap_socket(cockpit.socket, server_side=True)
+threading.Thread(target=cockpit.serve_forever, daemon=True).start()
 try:
     run = engine(
         "run", "-d", "--name", NAME, "--network=host", "--read-only",
         "--tmpfs=/tmp", "--cap-drop=all", "--cap-add=SETGID",
         "--security-opt=no-new-privileges",
-        "-v", tmp + ":/var/lib/incus:ro", IMAGE)
+        "-v", tmp + ":/var/lib/incus:ro", "-v", conf + ":/etc/incus-ui:ro", IMAGE)
     if run.returncode:
         sys.exit(run.stderr)
     for _ in range(50):
@@ -166,10 +217,70 @@ try:
         check("websocket from %s: %s" % (origin, answer.decode()), good)
         ws.close()
 
+    def login(user, password, **headers):
+        body = urllib.parse.urlencode({"user": user, "password": password})
+        status, page, reply = https("/login/try", "POST", body, **headers)
+        return status, reply["Set-Cookie"] or "", page
+
+    status, page, headers = https("/login")
+    check("https: the login page", status == 200 and b"/login/try" in page
+          and "default-src 'none'" in headers["Content-Security-Policy"])
+    for path in ("/ui/", "/ui/login", "/ui/project/default/instances"):
+        status, _, headers = https(path)
+        check("https: %s leads to it" % path, status == 302 and headers["Location"].endswith("/login"))
+    for path in ("/1.0", "/1.0/events", "/os/1.0", "/documentation/", "/ui/assets/" + assets[0]):
+        check("https: nothing without a login: " + path, https(path)[0] == 401)
+    check("https: internal addresses", https("/auth")[0] == 404)
+    for what, cookie in {"made up": "0" * 64, "empty": "", "a name of the store": "sessions"}.items():
+        check("https: a session %s" % what, https("/1.0", Cookie="__Host-incus-ui=" + cookie)[0] == 401)
+    check("https: a login from another site", login(
+        "root", PASSWORD, Origin="https://evil.example")[0] == 403)
+    check("https: a login with GET", https("/login/try")[0] == 405)
+    FakeCockpit.tries = 0
+    check("https: another user", login("simon", PASSWORD)[0] == 401 and not FakeCockpit.tries)
+    check("https: a wrong password", login("root", "wrong")[:2] == (401, ""))
+    time.sleep(7)
+    status, cookie, _ = login("root", PASSWORD, Origin="https://127.0.0.2:%d" % PORT, Sec_Fetch_Site="same-origin")
+    check("https: the right password", status == 303 and all(
+        a in cookie for a in ("__Host-incus-ui=", "Secure", "HttpOnly", "SameSite=Strict")))
+    cookie = "theme=x; " + cookie.split(";")[0]
+    check("https: the page", https("/ui/", Cookie=cookie)[1] == request("/ui/")[1])
+    check("https: the API", https("/1.0/x", Cookie=cookie)[1] == b"incus /1.0/x")
+    check("https: a large upload", https(
+        "/1.0/images", "POST", bytes(SIZE), Cookie=cookie)[1] == str(SIZE).encode())
+    check("https: refused with a session: another origin", https(
+        "/1.0", Cookie=cookie, Origin="https://evil.example")[0] == 403)
+    check("https: refused with a session: Cockpit's own port", https(
+        "/1.0", Cookie=cookie, Origin="https://127.0.0.2:9090", Sec_Fetch_Site="same-site")[0] == 403)
+    for value, answer in ((cookie, b"101"), ("", b"401")):
+        ws = TLS.wrap_socket(socket.create_connection(("127.0.0.2", PORT), timeout=10))
+        ws.sendall((
+            "GET /1.0/events HTTP/1.1\r\nHost: 127.0.0.2:%d\r\nUpgrade: websocket\r\n"
+            "Connection: Upgrade\r\nSec-WebSocket-Key: dGVzdA==\r\nCookie: %s\r\n"
+            "Sec-WebSocket-Version: 13\r\nOrigin: https://127.0.0.2:%d\r\n\r\n"
+            % (PORT, value, PORT)).encode())
+        good = ws.recv(4096).split()[1] == answer
+        if answer == b"101":
+            ws.sendall(b"ping")
+            good = good and ws.recv(100) == b"ping"
+        check("https: websocket: " + answer.decode(), good)
+        ws.close()
+    check("https: logout", https("/logout", Cookie=cookie)[0] == 303
+          and https("/1.0", Cookie=cookie)[0] == 401)
+    check("http on the port of https", request(
+        "/ui/", conn=http.client.HTTPConnection("127.0.0.2", PORT, timeout=10))[0] == 301)
+    FakeCockpit.down = True
+    check("https: Cockpit out of order", login("root", PASSWORD)[:2] == (502, ""))
+    FakeCockpit.down = None
+    check("https: a 200 that is no login", login("root", "wrong")[:2] == (502, ""))
+    FakeCockpit.down = False
+    check("https: many tries", 429 in [login("root", "wrong")[0] for _ in range(8)])
+
     with open("/proc/net/tcp") as tcp, open("/proc/net/tcp6") as tcp6:
-        listen = [line.split()[1] for line in [*tcp, *tcp6]
-                  if line.split()[3] == "0A" and line.split()[1].endswith(":%04X" % PORT)]
-    check("listens on the loopback address only", listen == ["0100007F:%04X" % PORT])
+        listen = sorted(line.split()[1] for line in [*tcp, *tcp6]
+                        if line.split()[3] == "0A" and line.split()[1].endswith(":%04X" % PORT))
+    check("listens on the given addresses only", listen == [
+        "0100007F:%04X" % PORT, "0200007F:%04X" % PORT])
 
     server.shutdown()
     server.server_close()
@@ -181,7 +292,11 @@ try:
     engine("stop", "-t", "10", NAME)
     check("stops at once", time.time() - begin < 8)
 finally:
-    print(engine("logs", NAME).stderr[-2000:])
+    logs = engine("logs", NAME)
+    logs = logs.stdout + logs.stderr
+    check("no password in the log", PASSWORD not in logs and "wrong" not in logs)
+    print(logs[-3000:])
     engine("rm", "-f", NAME)
     shutil.rmtree(tmp)
+    shutil.rmtree(conf)
 sys.exit(1 if failed else 0)
