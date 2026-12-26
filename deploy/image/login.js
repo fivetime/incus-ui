@@ -81,8 +81,7 @@ async function attempt(r) {
         SESSIONS().set(id, '1');
         setCookie(r, id, 12 * 3600);
         r.warn(`root logged in from ${r.remoteAddress}`);
-        r.headersOut.Location = '/ui/';
-        r.return(303);
+        r.return(303, '/ui/');
     } else if (status === 401 || status === 403) {
         r.warn(`failed login from ${r.remoteAddress}`);
         page(r, 401, 'Wrong user name or password. Only root can log in.');
@@ -97,8 +96,7 @@ function logout(r) {
         SESSIONS().delete(id);
     }
     setCookie(r, '', 0);
-    r.headersOut.Location = '/login';
-    r.return(303);
+    r.return(303, '/login');
 }
 
 export default { check, form, attempt, logout };

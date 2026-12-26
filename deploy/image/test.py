@@ -220,11 +220,15 @@ try:
     def login(user, password, **headers):
         body = urllib.parse.urlencode({"user": user, "password": password})
         status, page, reply = https("/login/try", "POST", body, **headers)
+        if status == 303:
+            check("https: a login leads to the UI", reply["Location"].endswith("/ui/"))
         return status, reply["Set-Cookie"] or "", page
 
     status, page, headers = https("/login")
     check("https: the login page", status == 200 and b"/login/try" in page
-          and "default-src 'none'" in headers["Content-Security-Policy"])
+          and "default-src 'none'" in headers["Content-Security-Policy"]
+          # With no-referrer, browsers send the form with "Origin: null".
+          and headers["Referrer-Policy"] == "same-origin")
     for path in ("/ui/", "/ui/login", "/ui/project/default/instances"):
         status, _, headers = https(path)
         check("https: %s leads to it" % path, status == 302 and headers["Location"].endswith("/login"))
@@ -265,7 +269,8 @@ try:
             good = good and ws.recv(100) == b"ping"
         check("https: websocket: " + answer.decode(), good)
         ws.close()
-    check("https: logout", https("/logout", Cookie=cookie)[0] == 303
+    status, _, headers = https("/logout", Cookie=cookie)
+    check("https: logout", status == 303 and headers["Location"].endswith("/login")
           and https("/1.0", Cookie=cookie)[0] == 401)
     check("http on the port of https", request(
         "/ui/", conn=http.client.HTTPConnection("127.0.0.2", PORT, timeout=10))[0] == 301)

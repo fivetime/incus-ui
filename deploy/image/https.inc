@@ -18,7 +18,8 @@ error_page 497 =301 https://$http_host$request_uri;
 
 add_header X-Frame-Options DENY always;
 add_header X-Content-Type-Options nosniff always;
-add_header Referrer-Policy no-referrer always;
+# Not no-referrer: a browser would send its forms with "Origin: null".
+add_header Referrer-Policy same-origin always;
 
 location = /auth {
     internal;
